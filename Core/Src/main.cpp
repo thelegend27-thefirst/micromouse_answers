@@ -37,6 +37,10 @@
 #include "i2c1.h" 
 #include "adc1.h"
 #include "IR_sensors.hpp"
+#include "bno055.hpp"
+#include "maze.hpp"
+#include "maze_config.hpp"
+#include "maze_motion.hpp"
  
 void StartDefaultTask(void *argument);
 void IR_sensor_task(void *argument);
@@ -56,6 +60,19 @@ QueueHandle_t imuQueue;
 // Optional debugger counters (do not mean that the whole firmware has failed).
 volatile uint32_t imuReadErrors = 0;
 volatile uint32_t imuInitErrors = 0;
+
+// Inspect these in your debugger while testing the maze planner.
+// Status: 0=starting, 1=needs IR calibration, 2=waiting for IR,
+// 3=planning-only, 4=moving, 5=goal, 6=no route, 7=motion error.
+volatile uint8_t mazeStatus = 0;
+volatile uint8_t mazeX = 0;
+volatile uint8_t mazeY = 0;
+volatile uint8_t mazeHeading = 0;
+volatile uint8_t mazePlannedDirection = 0;
+volatile uint16_t mazeDistance = 0;
+
+// The large 16x16 map and BFS queue live in static RAM, NOT the RTOS task stack.
+static Maze maze;
 
 int main(void)
 {
@@ -159,17 +176,108 @@ int main(void)
   * @retval None
   */
 /* USER CODE END Header_StartDefaultTask */
-void StartDefaultTask(void *argument)
-{
-  /* Infinite loop */
-  GPIO LED(GPIOA,GPIO_PIN_5);
-  motor_init();
-  while(1)
-  {
+        if (xQueuePeek(irQueue, &ir, pdMS_TO_TICKS(100)) != pdTRUE ||
+            (xTaskGetTickCount() - ir.timestamp_ticks) > pdMS_TO_TICKS(50))
+        {
+            mazeStatus = 2;
+            motor_brake();
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+
+        const bool leftWall = ir.left_IR_sensor >= MAZE_IR_LEFT_THRESHOLD;
+        const bool rightWall = ir.right_IR_sensor >= MAZE_IR_RIGHT_THRESHOLD;
+        const bool frontWall =
+            ir.front_left_IR_sensor >= MAZE_IR_FRONT_LEFT_THRESHOLD ||
+            ir.front_right_IR_sensor >= MAZE_IR_FRONT_RIGHT_THRESHOLD;
+
+        maze.observe(pose.x, pose.y, pose.heading, leftWall, frontWall, rightWall);
+        maze.floodFill();
+        mazeDistance = maze.distance(pose.x, pose.y);
+
+        MazeDirection next = pose.heading;
+        if (!maze.chooseNext(pose, next))
+        {
+            mazeStatus = 6;
+            break;
+        }
+        mazePlannedDirection = static_cast<uint8_t>(next);
+
+#if MAZE_ENABLE_MOTION
+        mazeStatus = 4;
+        if (!MazeMotion_Turn(pose.heading, next))
+        {
+            mazeStatus = 7;
+            break;
+        }
+        pose.heading = next;
+
+        // Advance the software position only after both wheel encoders confirm
+        // that the mouse physically traveled one cell.
+        if (!MazeMotion_ForwardCell())
+        {
+            mazeStatus = 7;
+            break;
+        }
+        uint8_t nextX = 0, nextY = 0;
+        if (!maze.neighbor(pose.x, pose.y, next, nextX, nextY))
+        {
+            mazeStatus = 7;
+            break;
+        }
+        pose.x = nextX;
+        pose.y = nextY;
+#else
+        // Planner/test mode: inspect mazePlannedDirection in the debugger.
+        // Do NOT update coordinates when the wheels have not moved.
+        mazeStatus = 3;
+        motor_brake();
+        LED.toggle();
+        vTaskDelay(pdMS_TO_TICKS(200));
+#endif
+    }
+
     motor_brake();
-    LED.toggle();
-    vTaskDelay(500);
-  }
+    while (1)
+    {
+        LED.toggle();
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
+
+void IR_sensor_task(void *argument)
+{
+    GPIO IR_LED1(GPIOB, GPIO_PIN_2);
+    GPIO IR_LED2(GPIOB, GPIO_PIN_4);
+    GPIO IR_LED3(GPIOB, GPIO_PIN_5);
+    GPIO IR_LED4(GPIOB, GPIO_PIN_12);
+
+    ADC1_Init();
+    Delay_US_Init();
+
+    enum IR_Receiver
+    {
+        IR_OUT_1 = 10,
+        IR_OUT_2 = 4,
+        IR_OUT_3 = 6,
+        IR_OUT_4 = 7
+    };
+
+    IR_readings readings{};
+    TickType_t lastWakeTime = xTaskGetTickCount();
+
+    while (1)
+    {
+        // These may be mismatched; check during testing.
+        readings.right_IR_sensor = IR_Read(IR_LED1, IR_OUT_1);
+        readings.left_IR_sensor = IR_Read(IR_LED2, IR_OUT_2);
+        readings.front_right_IR_sensor = IR_Read(IR_LED3, IR_OUT_3);
+        readings.front_left_IR_sensor = IR_Read(IR_LED4, IR_OUT_4);
+
+        readings.timestamp_ticks = xTaskGetTickCount();
+        xQueueOverwrite(irQueue, &readings);
+        vTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(10));
+    }
 }
 
 void IR_sensor_task(void *argument)
@@ -262,7 +370,6 @@ void IMU_task(void *argument)
                 lastWakeTime = xTaskGetTickCount();
             }
         }
-
         vTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(10));
     }
 }
