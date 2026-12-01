@@ -51,6 +51,11 @@ struct IR_readings{
 };
 
 QueueHandle_t irQueue;
+QueueHandle_t imuQueue;
+
+// Optional debugger counters (do not mean that the whole firmware has failed).
+volatile uint32_t imuReadErrors = 0;
+volatile uint32_t imuInitErrors = 0;
 
 int main(void)
 {
@@ -129,10 +134,10 @@ int main(void)
   }
 
   irQueue = xQueueCreate(1, sizeof(IR_readings));
+  imuQueue = xQueueCreate(1, sizeof(IMU_readings));
 
-  if (irQueue == NULL) {
-    Error_Handler();
-  }
+  if (irQueue == NULL || imuQueue == NULL)
+        Error_Handler();
 
   /* Init scheduler */
   vTaskStartScheduler();
@@ -220,14 +225,46 @@ void BLE_telemetry_task(void *argument)
 
 void IMU_task(void *argument)
 {
-  /* USER CODE BEGIN 5 */
-  
-  /* Infinite loop */
-  while(1)
-  {
-    vTaskDelay(10);
-  }
-  /* USER CODE END 5 */
+    // I2C1_Init() is called in main() before starting FreeRTOS.
+    // BNO055_Init() uses task delays, so it belongs here.
+    while (!BNO055_Init())
+    {
+        ++imuInitErrors;
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+
+    IMU_readings readings{};
+    uint8_t consecutiveErrors = 0;
+    TickType_t lastWakeTime = xTaskGetTickCount();
+
+    while (1)
+    {
+        if (BNO055_Read(readings))
+        {
+            readings.timestamp_ticks = xTaskGetTickCount();
+            xQueueOverwrite(imuQueue, &readings);
+            consecutiveErrors = 0;
+        }
+        else
+        {
+            ++imuReadErrors;
+            ++consecutiveErrors;
+
+            // If disconnected or reset, try to initialize again.
+            if (consecutiveErrors >= 10)
+            {
+                while (!BNO055_Init())
+                {
+                    ++imuInitErrors;
+                    vTaskDelay(pdMS_TO_TICKS(1000));
+                }
+                consecutiveErrors = 0;
+                lastWakeTime = xTaskGetTickCount();
+            }
+        }
+
+        vTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(10));
+    }
 }
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
